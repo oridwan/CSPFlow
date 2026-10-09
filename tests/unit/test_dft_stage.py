@@ -1059,3 +1059,145 @@ class TestTwoStepsThatDoNotDescribeTheSameCalculation:
         assert any(not e["passed"] for e in store.filter_events(sid))
         assert "dft_warning" in [name for name, _ in COLUMNS], \
             "the column must exist or the CSV drops the warning"
+
+
+# -- a crash is not a kill --------------------------------------------------
+
+class TestACrashIsNotAKill:
+    """D156. A killed process and a crashed one leave the same OUTCAR: no
+    epilogue. They want opposite remedies -- a kill wants the same calculation
+    resumed, a crash wants a different setting -- and the parser called both
+    "killed mid-run", so every crash was answered with `resume_from_contcar`,
+    which reproduces it exactly.
+
+    Measured on RE-magnets-CHGNet: 537 runs carried that label and 7 were really
+    killed. The rest named themselves in stdout -- 318 symmetry, 82 LAPACK, 38
+    exchange-correlation table -- and 300 structures spent their whole retry
+    budget rerunning an identical failing calculation.
+    """
+
+    @staticmethod
+    def _crashed(directory, stdout: str, *, outcar: bool = True):
+        """A run that stopped before VASP's epilogue, with `stdout` beside it."""
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "INCAR").write_text("IBRION = 1\nNSW = 99\nNELM = 200\n")
+        (directory / "OSZICAR").write_text("")
+        if outcar:
+            (directory / "OUTCAR").write_text("   NIONS =      4\n")   # no epilogue
+        (directory / "vasp.out").write_text(stdout)
+        return directory
+
+    @pytest.mark.parametrize("stdout, expected", [
+        ("|     Inconsistent Bravais lattice types found for crystalline and  |",
+         "symmetry_error"),
+        (" VERY BAD NEWS! internal error in subroutine RHOSYG: stars are not", "symmetry_error"),
+        (" VERY BAD NEWS! internal error in subroutine POSMAP: symmetry", "symmetry_error"),
+        (" VERY BAD NEWS! internal error in subroutine INVGRP: inverse of", "symmetry_error"),
+        (" LAPACK: Routine ZPOTRF failed! kpoint: 1 spin: 1", "lapack_error"),
+        ("|     ERROR FEXCF: supplied exchange-correlation table is too small |",
+         "xc_table_error"),
+        (" forrtl: severe (168): Program Exception - illegal instruction",
+         "illegal_instruction"),
+    ])
+    def test_the_crash_names_itself(self, tmp_path, stdout, expected):
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        outcome = read_job_directory(self._crashed(tmp_path / "relax", stdout))
+        assert outcome.exit_reason == expected
+        assert outcome.state == "failed", "a crash is not a timeout"
+        assert not outcome.converged
+
+    def test_a_real_kill_is_still_a_timeout(self, tmp_path):
+        """The 7 of 537 that were genuinely killed. Walltime says nothing in
+        stdout, so silence is the signature, and a resume is the right answer.
+        """
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        d = self._crashed(tmp_path / "relax",
+                          " running   16 mpi-ranks, on    1 nodes\n"
+                          "      LOOP:  cpu time  12.3: real time  12.4\n")
+        outcome = read_job_directory(d)
+        assert outcome.state == "timeout"
+        assert outcome.exit_reason == "OUTCAR has no epilogue (killed mid-run)"
+
+    def test_eddrmm_alone_classifies_nothing(self, tmp_path):
+        """EDDRMM is a warning 42% of the HEALTHY statics in that campaign also
+        carry. A signature that fires on good runs would send them down a repair
+        path they do not need, so it is deliberately not in the table.
+        """
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        d = self._crashed(tmp_path / "relax",
+                          " WARNING in EDDRMM: call to ZHEGV failed, returncode = 6 3 19\n")
+        assert read_job_directory(d).exit_reason == "OUTCAR has no epilogue (killed mid-run)"
+
+    def test_a_crash_before_the_first_step_leaves_no_outcar(self, tmp_path):
+        """The AVX-512 mismatch dies instantly and writes no OUTCAR at all, so
+        stdout is the only witness there is."""
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        d = self._crashed(tmp_path / "relax",
+                          " forrtl: severe (168): Program Exception - illegal instruction\n",
+                          outcar=False)
+        outcome = read_job_directory(d)
+        assert outcome.exit_reason == "illegal_instruction"
+        assert outcome.state == "failed"
+
+    def test_a_missing_outcar_with_no_stdout_still_says_so(self, tmp_path):
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        d = tmp_path / "relax"
+        d.mkdir()
+        assert read_job_directory(d).exit_reason == "no OUTCAR"
+
+    def test_a_finished_run_is_never_scanned_for_crashes(self, tmp_path):
+        """A healthy run whose stdout happens to mention one of the signatures
+        -- VASP prints warnings it recovers from -- must stay converged."""
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        d = tmp_path / "relax"
+        d.mkdir()
+        (d / "INCAR").write_text("IBRION = 1\nNSW = 99\nNELM = 200\n")
+        (d / "OUTCAR").write_text(
+            "   NIONS =      4\n reached required accuracy - stopping\n"
+            " General timing and accounting informations for this job:\n")
+        (d / "OSZICAR").write_text(
+            "RMM:  7    -0.20E+02    0.84E-06   -0.79E-08 11025   0.55E-06\n"
+            "   1 F= -.20E+02 E0= -.20E+02  d E =0.0  mag=  1.0\n")
+        (d / "vasp.out").write_text(" LAPACK: Routine ZPOTRF failed! kpoint: 1 spin: 1\n")
+        outcome = read_job_directory(d)
+        assert outcome.converged and outcome.state == "done"
+
+    def test_each_named_crash_has_a_rung_that_fits(self, cfg):
+        """The classification is only worth having if the ladder answers it."""
+        stage = DftStage(cfg)
+        for step, name in enumerate(stage.recipe.stage_names):
+            triggers = {rule.get("when"): rule for rule in stage.recipe.stages[step].retry}
+            for reason in ("symmetry_error", "lapack_error", "xc_table_error"):
+                assert reason in triggers, f"{name} has no rung for {reason}"
+            assert triggers["symmetry_error"]["set"] == {"ISYM": 0}
+            assert triggers["lapack_error"]["set"]["ALGO"] == "Normal"
+
+    def test_the_rung_is_chosen_for_a_crashed_run(self, cfg, tmp_path):
+        from cspflow.dft.vasp.parse import read_job_directory
+
+        stage = DftStage(cfg)
+        outcome = read_job_directory(self._crashed(
+            tmp_path / "relax", " VERY BAD NEWS! internal error in subroutine RHOSYG:"))
+        rule = stage._rule_for(0, outcome,
+                               JobStatus(job_id="1", state=JobState.failed,
+                                         exit_code=1, raw_state="FAILED"))
+        assert rule is not None and rule["set"] == {"ISYM": 0}, \
+            "the symmetry crash must get ISYM=0, not a resume"
+
+    def test_the_new_rungs_do_not_change_the_recipe_fingerprint(self, cfg):
+        """`recipe_id` hashes the INCAR of each stage, not its ladder. If a
+        repair rung changed it, this campaign would read an EMPTY reference set
+        (D101, closed as D117) -- the repair would cost the hull.
+        """
+        from cspflow.reference.computed import recipe_id
+
+        payload = recipe_id(cfg.campaign.dft, DftStage(cfg).recipe)
+        stage = DftStage(cfg).recipe.stages[0]
+        stage.retry.append({"when": "invented_reason", "set": {"ISYM": 0}})
+        assert recipe_id(cfg.campaign.dft, DftStage(cfg).recipe) == payload

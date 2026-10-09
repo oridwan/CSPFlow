@@ -609,3 +609,69 @@ def aggregate_array(job_id: str, tasks: Sequence[JobStatus]) -> JobStatus:
 _LIVE_ORDER = [JobState.running, JobState.queued, JobState.pending, JobState.held]
 # Which terminal outcome speaks for a finished array.
 _TERMINAL_ORDER = [JobState.failed, JobState.timeout, JobState.cancelled, JobState.done]
+
+
+#: The phase suffixes `scripts/campaign_driver.sbatch` gives a driver job. The
+#: `--only <stage>` case produces a four-character stage prefix instead, so the
+#: set is not closed and must not be used as a whitelist.
+DRIVER_PHASES = frozenset({"pre", "dft", "all", "run"})
+
+#: The name a driver carries until it renames itself (`#SBATCH --job-name`, read
+#: at submit time, before the script knows which campaign it got).
+DRIVER_DEFAULT_NAME = "csp-driver"
+
+
+def is_driver_job_name(job_name: str, campaign_name: str) -> bool:
+    """Is this queued job a DRIVER for `campaign_name`?
+
+    The driver is the only writer of a campaign database (D056), so every
+    repair script refuses to run while one is queued. That guard was written
+    three times as
+
+        job_name.startswith(f"{campaign_name}-d")
+
+    which is wrong, and silently: `campaign_driver.sbatch:140` names the job
+    `<campaign>-<phase>` where phase is `pre`, `dft`, `all`, `run`, or a
+    four-character `--only` stage prefix. `-d` matches only `dft` and `dedu`.
+    A full-slice driver is named `<campaign>-all`, so on 2026-10-04
+    `reparse_dft.py` ran against RE-magnets-CHGNet with the driver live and
+    writing, and never printed the refusal it exists to print.
+
+    The rule here is the complement instead of a whitelist, so a phase nobody
+    has thought of yet still counts as a driver -- the safe direction for a
+    guard. A driver's suffix is a single bare word; a per-structure worker job
+    is `<campaign>-<id>-<formula>`, which both starts with a digit and carries
+    further hyphens.
+    """
+    if job_name == DRIVER_DEFAULT_NAME:
+        return True
+    prefix = f"{campaign_name}-"
+    if not job_name.startswith(prefix):
+        return False
+    tail = job_name[len(prefix):]
+    return bool(tail) and "-" not in tail and not tail[:1].isdigit()
+
+
+def driver_jobs(campaign_name: str, *, user: str | None = None,
+                timeout: int = 60) -> list[str]:
+    """Job ids of this campaign's queued drivers. Empty list if SLURM is absent.
+
+    Deliberately fails OPEN on a missing or broken `squeue` -- a developer
+    machine has no scheduler and no driver either -- but a caller about to
+    write must still say so, which is why every call site prints what it found.
+    """
+    import getpass
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["squeue", "-h", "-u", user or getpass.getuser(), "-o", "%A|%j"],
+            capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        jid, _, name = line.partition("|")
+        if name.strip() and is_driver_job_name(name.strip(), campaign_name):
+            found.append(jid.strip())
+    return found

@@ -7,6 +7,7 @@ this account's real `sacct`/`squeue`/`scontrol` output, not invented -- notably
 `state == "CANCELLED"` comparison misses entirely.
 """
 
+import types
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,8 @@ from cspflow.scheduler import (
     compute_throttle,
     for_machine,
 )
-from cspflow.scheduler.slurm import parse_elapsed, parse_exit_code, parse_tres, normalise_state
+from cspflow.scheduler.slurm import (is_driver_job_name, normalise_state,
+                                     parse_elapsed, parse_exit_code, parse_tres)
 
 MACHINES = Path(__file__).resolve().parents[2] / "src" / "cspflow" / "machines"
 
@@ -631,3 +633,90 @@ class TestStepCausePromotion:
         assert set(out) == {"9_2"}
         assert out["9_2"].job_id == "9_2"
         assert out["9_2"].alloc_cpus == 64
+
+
+class TestAGuardThatNamesTheWrongJobIsNoGuard:
+    """The driver is a campaign's only writer (D056), and every repair script
+    refuses to run while one is queued. That guard was spelled
+
+        job_name.startswith(f"{campaign_name}-d")
+
+    in three scripts. `campaign_driver.sbatch:140` names a driver
+    `<campaign>-<phase>` where phase is `pre`, `dft`, `all`, `run`, or a
+    four-character `--only` stage prefix -- so `-d` matched only two of them.
+    On 2026-10-04 `reparse_dft.py` ran against RE-magnets-CHGNet with
+    `RE-magnets-CHGNet-all` live and writing, and never printed the refusal.
+
+    The rule is now the complement rather than a whitelist: a phase nobody has
+    invented yet still reads as a driver, which is the safe direction to be
+    wrong in for a guard (D157).
+    """
+
+    CAMPAIGN = "RE-magnets-CHGNet"
+
+    @pytest.mark.parametrize("phase", ["all", "pre", "dft", "run",
+                                       "sour", "scre", "dedu", "refe",
+                                       "filt", "anal", "expo"])
+    def test_every_phase_the_sbatch_can_produce_reads_as_a_driver(self, phase):
+        assert is_driver_job_name(f"{self.CAMPAIGN}-{phase}", self.CAMPAIGN)
+
+    def test_the_bug_itself(self):
+        """The case that actually happened. This is the regression."""
+        assert is_driver_job_name("RE-magnets-CHGNet-all", "RE-magnets-CHGNet")
+
+    def test_a_phase_nobody_has_invented_yet_still_counts(self):
+        assert is_driver_job_name(f"{self.CAMPAIGN}-newstage", self.CAMPAIGN)
+
+    def test_the_name_before_it_renames_itself_counts(self):
+        """`#SBATCH --job-name` is read at submit time, before the script knows
+        which campaign it got, so there is a window where the driver is called
+        `csp-driver` and nothing else."""
+        assert is_driver_job_name("csp-driver", self.CAMPAIGN)
+
+    @pytest.mark.parametrize("name", [
+        "RE-magnets-CHGNet-13642-FePrV-RTM-0013642",   # a per-structure job
+        "RE-magnets-CHGNet-1071-AlDy2",
+        "RE-magnets-CHGNet-7036-Co4La2-RTM",
+    ])
+    def test_a_worker_job_is_not_a_driver(self, name):
+        """Refusing on these would make every repair script unusable: 160 of
+        them were in the queue when this was written."""
+        assert not is_driver_job_name(name, self.CAMPAIGN)
+
+    @pytest.mark.parametrize("name", ["bench_eval", "perdof_gen",
+                                      "CeFeB-all", "other-campaign-dft"])
+    def test_another_campaign_or_another_project_is_not_a_driver(self, name):
+        assert not is_driver_job_name(name, self.CAMPAIGN)
+
+    def test_the_bare_prefix_is_not_a_driver(self):
+        """`<campaign>-` with nothing after it is a truncated name, not a phase."""
+        assert not is_driver_job_name(f"{self.CAMPAIGN}-", self.CAMPAIGN)
+
+    def test_a_campaign_whose_name_is_a_prefix_of_another(self):
+        """`RE-magnets` must not claim `RE-magnets-CHGNet-all`: the tail there is
+        `CHGNet-all`, which carries a hyphen and so is not a phase."""
+        assert not is_driver_job_name("RE-magnets-CHGNet-all", "RE-magnets")
+
+    def test_no_slurm_means_no_drivers_rather_than_a_crash(self, monkeypatch):
+        """A developer machine has no `squeue` and no driver either."""
+        import subprocess
+
+        from cspflow.scheduler import slurm as mod
+
+        def boom(*a, **k):
+            raise FileNotFoundError("squeue")
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        assert mod.driver_jobs(self.CAMPAIGN) == []
+
+    def test_it_returns_the_job_id_of_a_queued_driver(self, monkeypatch):
+        import subprocess
+
+        from cspflow.scheduler import slurm as mod
+
+        out = ("27158189|RE-magnets-CHGNet-all\n"
+               "27158580|RE-magnets-CHGNet-7257-CoLa4Mn\n"
+               "27100000|bench_eval\n")
+        monkeypatch.setattr(subprocess, "run",
+                            lambda *a, **k: types.SimpleNamespace(stdout=out))
+        assert mod.driver_jobs(self.CAMPAIGN) == ["27158189"]

@@ -20,6 +20,7 @@ from cspflow.dft.layout import (
     Layout,
     resolve,
     run_slug,
+    runs_index,
     seed_label,
     slugify,
     structure_id_of,
@@ -150,3 +151,63 @@ def test_the_schema_default_is_one_directory_per_structure():
     from cspflow.config.schema import Dft
 
     assert Dft().layout == "runs"
+
+
+class TestOneDirectoryPassAnswersEveryLookup:
+    """`runs_index` exists because the obvious spelling does not scale (D157).
+
+    Every repair script independently wrote "which directory belongs to
+    structure N" as a fresh `runs.iterdir()` plus an `is_dir()` per entry,
+    inside a loop over structures. On RE-magnets-CHGNet that is 14,398 entries
+    re-listed 14,269 times -- 205 million stat calls over NFS -- and the script
+    sat in uninterruptible sleep for a quarter of an hour with no output, which
+    is indistinguishable from a hang.
+
+    These tests pin the behaviour, not the speed. The speed was measured on the
+    live tree: 0.09 s for one pass over 14,406 structures.
+    """
+
+    @staticmethod
+    def _tree(root, slugs):
+        runs = root / "runs"
+        runs.mkdir(parents=True)
+        for slug in slugs:
+            (runs / slug).mkdir()
+        return root
+
+    def test_it_maps_each_id_to_its_directory(self, tmp_path):
+        root = self._tree(tmp_path, ["0007-Fe2Y-seed", "0042-Co4Sm-seed"])
+        index = runs_index(root)
+        assert set(index) == {7, 42}
+        assert index[7] == [root / "runs" / "0007-Fe2Y-seed"]
+
+    def test_a_missing_runs_directory_is_empty_not_an_error(self, tmp_path):
+        """A `stages` campaign has no `runs/`, and a caller must not crash on it."""
+        assert runs_index(tmp_path) == {}
+
+    def test_a_file_among_the_directories_is_ignored(self, tmp_path):
+        root = self._tree(tmp_path, ["0007-Fe2Y-seed"])
+        (root / "runs" / "0009-Co2Y-seed").write_text("not a directory")
+        assert set(runs_index(root)) == {7}
+
+    def test_a_name_with_no_structure_id_is_ignored(self, tmp_path):
+        """`discarded`, `POTCARs`, a stray scratch folder -- none is a run."""
+        root = self._tree(tmp_path, ["0007-Fe2Y-seed", "POTCARs", "scratch"])
+        assert set(runs_index(root)) == {7}
+
+    def test_several_directories_for_one_id_come_back_sorted(self, tmp_path):
+        """A requeue leaves the old folder beside the new one; order must be
+        deterministic or the caller moves a different directory each run."""
+        root = self._tree(tmp_path, ["0007-Fe2Y-b", "0007-Fe2Y-a"])
+        assert runs_index(root)[7] == [root / "runs" / "0007-Fe2Y-a",
+                                       root / "runs" / "0007-Fe2Y-b"]
+
+    def test_it_agrees_with_the_listing_it_replaced(self, tmp_path):
+        """The old spelling and the new one must give the same answer."""
+        slugs = [f"{i:04d}-Fe{i}Y-seed" for i in (3, 11, 250, 1999)]
+        root = self._tree(tmp_path, slugs + ["POTCARs"])
+        index = runs_index(root)
+        for sid in (3, 11, 250, 1999):
+            old = [d for d in sorted((root / "runs").iterdir())
+                   if d.is_dir() and structure_id_of(d.name) == sid]
+            assert index.get(sid, []) == old

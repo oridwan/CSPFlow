@@ -74,6 +74,29 @@ stages:
         # `--mem` is estimated per structure now, but an estimate can miss. This
         # is the rung that catches the miss instead of failing the structure.
         resources: {mem: 64G}
+      # The three rungs below exist because VASP aborts far more often than it
+      # is killed, and until D156 every abort was labelled "killed mid-run" --
+      # a string no rung names, so `_rule_for` returned None and the structure
+      # failed on its FIRST attempt with no ladder at all (487 of 537 in
+      # RE-magnets-CHGNet). Counts below are from those 537 aborted runs.
+      - when: symmetry_error
+        # 318 of 537. The cell drifts during relaxation until the symmetry
+        # found at step 0 no longer maps onto it, and VASP stops: RHOSYG,
+        # POSMAP, INVGRP, or "Inconsistent Bravais lattice types". VASP's own
+        # message suggests changing SYMPREC; switching symmetry off is the
+        # stronger version of that and costs only time, never physics.
+        set: {ISYM: 0}
+      - when: lapack_error
+        # 82 of 537. ZPOTRF/EDDDAV: the Cholesky factorisation of the subspace
+        # matrix fails. The geometries are sane -- minimum interatomic
+        # distances 1.8-3.1 A across a sample of twelve -- so this is the
+        # diagonaliser, not the structure, and Davidson is the stable fallback.
+        set: {ALGO: Normal}
+      - when: xc_table_error
+        # 38 of 537. FEXCF: the charge density ran off the exchange-correlation
+        # table, which follows a step that moved the ions too far. A smaller
+        # step and the steadier algorithm together.
+        set: {ALGO: Normal, POTIM: 0.1}
 
   - name: static
     inherit: relax          # copies every tag above, then overrides
@@ -94,3 +117,12 @@ stages:
         resources: {time: "24:00:00"}
       - when: scf_not_converged
         set: {ALGO: Normal, NELM: 300}
+      # A static aborts for the same reasons a relax does -- 52 of the 537
+      # aborted runs were statics -- and it inherits the relaxed geometry, so
+      # the symmetry it finds is the one the relaxation drifted into.
+      - when: symmetry_error
+        set: {ISYM: 0}
+      - when: lapack_error
+        set: {ALGO: Normal}
+      - when: xc_table_error
+        set: {ALGO: Normal}

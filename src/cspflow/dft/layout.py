@@ -34,6 +34,7 @@ same name and different contents is how a job gets matched to the wrong folder.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -144,6 +145,26 @@ class Layout:
         return self.name == "runs" and path.parent.name == "runs"
 
 
+def _has_any_entry(directory: Path) -> bool:
+    """Does `directory` contain anything? Answered without listing all of it.
+
+    This was `directory.is_dir() and any(directory.iterdir())`, which reads as a
+    short-circuit and is not one: `Path.iterdir` calls `os.listdir`, which builds
+    the WHOLE list before yielding the first name. On RE-magnets-CHGNet's 14,406
+    run directories over NFS that one `any()` cost 10.8 s warm and **57 s cold**
+    -- paid by `resolve()` on every `csp status`, every driver start and every
+    repair script, including the ones that were about to refuse and exit.
+
+    `os.scandir` streams from the readdir buffer instead, so `next()` returns
+    after the first batch: one network round trip rather than ~30.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            return next(entries, None) is not None
+    except (OSError, ValueError):            # missing, or not a directory
+        return False
+
+
 def resolve(configured: str, dft_root: Path) -> tuple[str, str]:
     """The layout to actually use, and why, given what is on disk.
 
@@ -160,8 +181,7 @@ def resolve(configured: str, dft_root: Path) -> tuple[str, str]:
     has_stage_dirs = any(root.glob("dft-*-*/OUTCAR")) or any(
         p.is_dir() and re.match(r"^dft-\d+-\w+$", p.name) for p in root.glob("dft-*")
     ) if root.is_dir() else False
-    has_run_dirs = (root / "runs").is_dir() and any((root / "runs").iterdir()) \
-        if root.is_dir() else False
+    has_run_dirs = _has_any_entry(root / "runs") if root.is_dir() else False
 
     if has_stage_dirs and not has_run_dirs and configured != "stages":
         return "stages", (
@@ -249,3 +269,43 @@ def share_potcar(directory: Path, store_dir: Path) -> Path | None:
         return shared
     except OSError:
         return None
+
+
+def runs_index(dft_root: Path) -> dict[int, list[Path]]:
+    """structure id -> its directories under `runs/`, read in ONE pass.
+
+    Every repair script needs "which directory belongs to structure N", and
+    each one first wrote it as a fresh listing inside a loop over structures:
+
+        for d in (dft_root / "runs").iterdir():
+            if d.is_dir() and structure_id_of(d.name) == sid:
+
+    That is one full directory listing plus a stat per entry, PER STRUCTURE.
+    Measured on RE-magnets-CHGNet (14,398 run directories on NFS):
+
+        requeue.py      537 structures x 14,398 =   7.7M stat calls
+        reparse_dft.py  14,269 structures        = 205M stat calls
+
+    Both read as a hang -- uninterruptible sleep, no output, nothing written.
+    One pass over the tree answers every lookup instead, and `scandir` is used
+    rather than `iterdir` + `is_dir()` because it carries the directory flag
+    back from the single readdir syscall instead of paying a stat per entry.
+
+    Callers that MOVE directories (requeue --from-seed) must build the index
+    once and not re-read it afterwards; this function deliberately holds no
+    cache of its own, so a caller that wants one owns the staleness.
+    """
+    runs = Path(dft_root) / "runs"
+    index: dict[int, list[Path]] = {}
+    if not runs.is_dir():
+        return index
+    with os.scandir(runs) as entries:
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            found = structure_id_of(entry.name)
+            if found is not None:
+                index.setdefault(int(found), []).append(Path(entry.path))
+    for paths in index.values():
+        paths.sort()
+    return index

@@ -218,3 +218,64 @@ def test_exiting_zero_with_no_outcar_is_not_success(tmp_path):
     assert proc.returncode == 0
     assert (run / FAILED_STEP).read_text().strip() == "relax"
     assert not (run / "static" / "vasp.out").exists()
+
+
+# ---------------------------------------------------------------------------
+# D155: a converged job drops its charge densities; a failed one keeps them.
+# ---------------------------------------------------------------------------
+
+
+def fake_vasp_with_densities(tmp_path, outcar, oszicar):
+    """`fake_vasp`, plus the density files VASP writes when LCHARG is set."""
+    binary = fake_vasp(tmp_path, outcar, oszicar)
+    text = Path(binary).read_text().replace(
+        "exit 0\n", "printf 'rho\\n' > CHG\nprintf 'rho\\n' > CHGCAR\nexit 0\n")
+    Path(binary).write_text(text)
+    return binary
+
+
+def test_a_converged_job_purges_its_charge_densities(tmp_path):
+    """600 GB of RE-magnets-CHGNet was CHG + CHGCAR that nothing ever read."""
+    run = tmp_path / "run"
+    (run / "relax").mkdir(parents=True)
+    binary = fake_vasp_with_densities(tmp_path, CONVERGED_OUTCAR, UNCONVERGED_OSZICAR)
+
+    proc = write_and_run(tmp_path, ["relax"], binary, run)
+
+    assert proc.returncode == 0, proc.stderr
+    assert "purged: CHG CHGCAR WAVECAR" in proc.stdout
+    assert not (run / "relax" / "CHG").exists()
+    assert not (run / "relax" / "CHGCAR").exists()
+    assert (run / "relax" / "OUTCAR").is_file(), "the result itself must stay"
+
+
+def test_an_unconverged_job_keeps_its_charge_densities(tmp_path):
+    """A failed job is the one somebody reads; the purge must not reach it."""
+    run = tmp_path / "run"
+    (run / "relax").mkdir(parents=True)
+    binary = fake_vasp_with_densities(tmp_path, UNCONVERGED_OUTCAR, UNCONVERGED_OSZICAR)
+
+    proc = write_and_run(tmp_path, ["relax"], binary, run)
+
+    assert (run / FAILED_STEP).read_text().strip() == "relax"
+    assert "purged" not in proc.stdout
+    assert (run / "relax" / "CHGCAR").is_file()
+    assert (run / "relax" / "CHG").is_file()
+
+
+def test_a_crashed_step_keeps_its_charge_densities(tmp_path):
+    """Non-zero exit: same rule, different exit path."""
+    run = tmp_path / "run"
+    (run / "relax").mkdir(parents=True)
+    (run / "relax" / "CHGCAR").write_text("rho\n")
+
+    proc = write_and_run(tmp_path, ["relax"], "false", run)
+
+    assert proc.returncode != 0
+    assert (run / "relax" / "CHGCAR").is_file()
+
+
+def test_the_purge_can_be_switched_off():
+    body = render(["relax", "static"], launcher="", binary="vasp",
+                  campaign=CAMPAIGN, ntasks=64, purge=())
+    assert "rm -f" not in body.split("all steps done")[1]

@@ -35,9 +35,15 @@ WHAT IT DOES
     through screen -> reference -> filter -> dft exactly like the first batch.
 
 INPUTS
-    -c / --campaign   campaign.yaml (default: campaign.yaml in the cwd)
-    --dry-run         report what would be added, write nothing
+    -c / --campaign   campaign.yaml, or the folder holding it (default: the cwd)
+    --apply           actually write. WITHOUT IT THIS IS A DRY RUN.
+    --force           skip the running-driver check (you have checked)
     Requires CSPFLOW_STORE to be set, as `csp run` does.
+
+REFUSES
+    while a driver for this campaign is in the queue. The driver is the only
+    writer (D056), and this script inserts rows; two writers is how a campaign
+    loses work. `scancel` it, run this, start it again.
 
 OUTPUTS
     rows added to the campaign database; a printed summary.
@@ -47,8 +53,8 @@ RUN
     conda activate cspflow
     cd <campaign folder>
     export CSPFLOW_STORE=/scratch/oridwan/mp-reference
-    python /projects/mmi/Ridwan/cspflow/scripts/repair/ingest_new_seeds.py -c campaign.yaml --dry-run
-    python /projects/mmi/Ridwan/cspflow/scripts/repair/ingest_new_seeds.py -c campaign.yaml
+    python /projects/mmi/Ridwan/cspflow/scripts/repair/ingest_new_seeds.py -c .
+    python /projects/mmi/Ridwan/cspflow/scripts/repair/ingest_new_seeds.py -c . --apply
 """
 from __future__ import annotations
 
@@ -58,18 +64,53 @@ from pathlib import Path
 
 from cspflow.config.loader import load_campaign
 from cspflow.db.store import Origin, Store, StructureState
+from cspflow.scheduler.slurm import driver_jobs
 from cspflow.source import expand_all
+
+
+def queued_drivers(campaign_name: str) -> list[str]:
+    """Driver jobs of this campaign that SLURM still knows about.
+
+    This used to test `name.startswith(f"{campaign_name}-d")`, which matches
+    only the `dft` and `dedu` phases. A driver over the whole funnel is named
+    `<campaign>-all`, so the guard below -- the one thing standing between this
+    script and a second writer on a live database -- did not fire (D157). The
+    rule now lives in `cspflow.scheduler.slurm` so there is one copy of it.
+    """
+    return driver_jobs(campaign_name)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-c", "--campaign", default="campaign.yaml")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("-c", "--campaign", default=".",
+                    help="campaign.yaml, or the folder holding it")
+    ap.add_argument("--apply", action="store_true",
+                    help="actually write; without it this is a dry run")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="accepted and ignored -- a dry run is the default now")
+    ap.add_argument("--force", action="store_true",
+                    help="skip the running-driver check (you have checked)")
     a = ap.parse_args()
 
+    # A folder is what every other repair script takes, and `-c .` is what the
+    # docs show. Resolving it here rather than failing with "campaign file not
+    # found: <the folder you are standing in>".
     path = Path(a.campaign).resolve()
+    if path.is_dir():
+        path = path / "campaign.yaml"
     cfg = load_campaign(str(path))
     base = path.parent
+
+    drivers = queued_drivers(cfg.campaign.name)
+    if drivers and not a.apply:
+        print(f"note: driver {', '.join(drivers)} is in the queue; this dry run "
+              f"is safe, but --apply would refuse.\n")
+    if drivers and a.apply and not a.force:
+        print(f"refusing: driver {', '.join(drivers)} is in the queue for "
+              f"{cfg.campaign.name}. The driver is the only writer (D056) -- "
+              f"scancel it, run this, then start it again. --force overrides.",
+              file=sys.stderr)
+        return 1
 
     workdir = Path(str(cfg.campaign.workdir).replace("$USER", __import__("os").environ["USER"]))
     db = workdir / "campaign.db"
@@ -115,8 +156,12 @@ def main() -> int:
         print("\nnothing new to add.")
         return 1
 
-    if a.dry_run:
-        print(f"\n--dry-run: would add {len(added)} structure(s), wrote nothing.")
+    if not a.apply:
+        # Dry by default, like every other repair script. It used to be the
+        # other way round -- `--dry-run` opt-in -- so the command people typed
+        # with "# dry run" beside it was in fact the one that wrote.
+        print(f"\ndry run: would add {len(added)} structure(s), wrote nothing. "
+              f"Pass --apply to write.")
         return 0
 
     for s in added:

@@ -210,6 +210,58 @@ def _slurm_id_from_dir(directory: Path) -> str:
     return ""
 
 
+# --------------------------------------------------------------------------
+# Why a run that wrote no epilogue stopped
+# --------------------------------------------------------------------------
+# A killed process and a crashed one look identical in the OUTCAR: neither
+# reaches VASP's "General timing" epilogue. They want opposite remedies -- a
+# kill wants the same calculation resumed, a crash wants a different setting --
+# so calling every crash a timeout sends it back through `resume_from_contcar`
+# to reproduce itself. Measured on RE-magnets-CHGNet (D156): 537 runs carried
+# "killed mid-run", of which 7 were actually killed; 300 structures burned their
+# whole retry budget re-running an identical failing calculation.
+#
+# VASP names its own failures in stdout. Every signature below was taken from a
+# real failure in that campaign, with the count it accounted for.
+VASP_ERROR_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("Inconsistent Bravais lattice", "symmetry_error"),     # 129
+    ("RHOSYG", "symmetry_error"),                           # 106
+    ("POSMAP", "symmetry_error"),                           #  53
+    ("INVGRP", "symmetry_error"),                           #  30
+    ("SGRCON", "symmetry_error"),
+    ("ZPOTRF", "lapack_error"),                             #  78
+    ("EDDDAV", "lapack_error"),                             #   4
+    ("FEXCF", "xc_table_error"),                            #  38
+    ("Illegal instruction", "illegal_instruction"),         #   6, a non-AVX-512 node
+    ("forrtl: severe (168)", "illegal_instruction"),
+)
+
+# stdout files a run may leave, newest content last. `vasp.out` is what the
+# runscript redirects to; the other two are what SLURM writes if it does not.
+_STDOUT_NAMES = ("vasp.out", "stderr", "slurm.out")
+_ERROR_SCAN_BYTES = 40_000
+
+
+def vasp_error(directory: Path) -> str:
+    """Name the failure VASP reported in stdout, or `""` if it reported none.
+
+    `EDDRMM` is deliberately absent. It is a warning that 42 % of the HEALTHY
+    statics in RE-magnets-CHGNet also carry, so on its own it identifies
+    nothing -- a signature that fires on good runs would send them down a repair
+    path they do not need.
+    """
+    text = ""
+    for name in _STDOUT_NAMES:
+        try:
+            text += tail_text(directory / name, _ERROR_SCAN_BYTES)
+        except OSError:                       # not every run leaves every file
+            continue
+    for needle, reason in VASP_ERROR_SIGNATURES:
+        if needle in text:
+            return reason
+    return ""
+
+
 def read_job_directory(directory: Path) -> JobOutcome:
     """Classify one VASP run directory.
 
@@ -254,11 +306,17 @@ def read_job_directory(directory: Path) -> JobOutcome:
 
     converged = (outcar.converged or (static and outcar.finished)) and scf_converged
 
+    crash = vasp_error(directory) if not (outcar.exists and outcar.finished) else ""
     if not outcar.exists:
-        state, reason = "failed", "no OUTCAR"
+        # A crash before the first ionic step leaves no OUTCAR at all, and the
+        # node architecture mismatch (D-series AVX-512) leaves nothing else to
+        # go on either, so stdout is the only witness.
+        state, reason = "failed", crash or "no OUTCAR"
     elif not outcar.finished:
-        # No epilogue: the process was killed. Walltime is the usual cause.
-        state, reason = "timeout", "OUTCAR has no epilogue (killed mid-run)"
+        # No epilogue. Either VASP aborted -- and then it said why -- or the
+        # process was killed, which is silent. Only the second wants a resume.
+        state, reason = ("failed", crash) if crash else (
+            "timeout", "OUTCAR has no epilogue (killed mid-run)")
     elif converged:
         state, reason = "done", ""
     elif not scf_converged:

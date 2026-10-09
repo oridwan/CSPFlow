@@ -99,7 +99,10 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import getpass
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -109,7 +112,9 @@ from pathlib import Path
 
 from cspflow.config.loader import load_campaign
 from cspflow.db.store import Store, StructureState
-from cspflow.dft.layout import Layout, resolve as resolve_layout
+from cspflow.dft.layout import Layout, resolve as resolve_layout, runs_index
+from cspflow.dft.recipe import load_recipe
+from cspflow.scheduler.slurm import is_driver_job_name
 
 STEP_KEY = "dft_step"
 ATTEMPT_KEY = "dft_attempt"
@@ -138,6 +143,47 @@ def squeue_rows() -> list[tuple[str, str]]:
     return rows
 
 
+@functools.lru_cache(maxsize=4)
+def _runs_index(dft_root: Path) -> dict[int, list[Path]]:
+    """`layout.runs_index`, cached, because `dirs_for` is called per structure.
+
+    The cache is what makes one directory pass serve 537 lookups; it goes stale
+    as `--from-seed` moves directories out, and that is safe because each
+    structure is processed once, so an entry is never read after its directory
+    has moved. Measured on RE-magnets-CHGNet: 0.1 s for the pass, then ~12 s for
+    537 lookups, all of it in the `resolve()` safety check below.
+    """
+    return runs_index(dft_root)
+
+
+def previous_step_dir(layout: Layout, sid: int, dft_root: Path,
+                      steps: list[str], step: int) -> Path | None:
+    """The directory holding the geometry a resume at `step` must start from.
+
+    `DftStage.build` reads the geometry for step N from `<dft_dir>/CONTCAR`
+    (dft_stage.py:663), and `dft_dir` is stamped with whatever step finished LAST
+    -- for a completed structure that is the final step. So resuming at the static
+    while leaving `dft_dir` alone points the stage at `static/CONTCAR`: its own
+    output, not its input.
+
+    That is not merely imprecise, it is fatal. A static runs `NSW: 0`, and the
+    campaign's statics have no CONTCAR at all; the driver raised InputError on the
+    first such structure and the run ended. So `--step N` restamps `dft_dir` onto
+    step N-1, which is both what the stage needs and the honest provenance for the
+    geometry the run will use.
+
+    Returns None when the directory cannot be identified, which the caller turns
+    into a refusal rather than a guess.
+    """
+    if step <= 0:
+        return None
+    previous = steps[step - 1]
+    if layout.name == "runs":
+        found = _runs_index(dft_root).get(sid, [])
+        return (found[0] / previous) if found else None
+    return dft_root / f"dft-{sid}-{previous}"
+
+
 def dirs_for(layout: Layout, sid: int, dft_root: Path) -> list[Path]:
     """Every directory on disk that belongs to THIS structure, and nothing else.
 
@@ -151,13 +197,8 @@ def dirs_for(layout: Layout, sid: int, dft_root: Path) -> list[Path]:
     `stages` there is no per-structure directory -- only per-step ones -- and
     all of them are returned.
     """
-    from cspflow.dft.layout import structure_id_of
-
     if layout.name == "runs":
-        runs = dft_root / "runs"
-        found = [d for d in sorted(runs.iterdir())
-                 if d.is_dir() and structure_id_of(d.name) == sid] \
-            if runs.is_dir() else []
+        found = _runs_index(dft_root).get(sid, [])
     else:
         found = [d for d in sorted(dft_root.glob(f"dft-{sid}-*")) if d.is_dir()]
 
@@ -236,6 +277,16 @@ def main() -> int:
     ap.add_argument("--job", action="append", default=[],
                     help="with --dead-jobs: only this slurm id; repeatable")
     ap.add_argument("--from-seed", action="store_true")
+    ap.add_argument("--step", type=int, default=None, metavar="N",
+                    help="re-run from step N (0 = the first stage), keeping every "
+                         "earlier step's output on disk. Use this to redo a failed "
+                         "static at the geometry its converged relax already found.")
+    ap.add_argument("--set", action="append", default=[], metavar="TAG=VALUE",
+                    help="INCAR override for the first re-run, e.g. --set ALGO=Normal "
+                         "--set NELM=300. Requires --step. Written to "
+                         "dft_last_remedy, which the DFT stage decodes into "
+                         "incar_overrides at submit time; it is NOT part of "
+                         "recipe_id, so it cannot split the hull's settings.")
     ap.add_argument("--reason-note", default=None)
     ap.add_argument("--discard-dir", default=None)
     ap.add_argument("--apply", action="store_true")
@@ -246,6 +297,39 @@ def main() -> int:
         print("refusing: --from-seed discards work, so --reason-note is "
               "required. It is recorded in the discarded directory's name and "
               "in a NOTE file inside it.", file=sys.stderr)
+        return 1
+
+    if args.set and args.step is None:
+        print("refusing: --set writes the override for the FIRST re-run, which "
+              "only means something when --step says where that run starts.",
+              file=sys.stderr)
+        return 1
+
+    # Parsed here so a typo fails before anything is written. Values are kept as
+    # strings unless they are plainly numeric: VASP tags are not uniformly typed
+    # (ALGO=Normal, NELM=300, EDIFF=1e-6) and guessing wrong writes a bad INCAR.
+    overrides: dict[str, object] = {}
+    for item in args.set:
+        if "=" not in item:
+            print(f"refusing: --set {item!r} is not TAG=VALUE.", file=sys.stderr)
+            return 1
+        tag, _, raw = item.partition("=")
+        tag, raw = tag.strip(), raw.strip()
+        if not tag:
+            print(f"refusing: --set {item!r} has no tag.", file=sys.stderr)
+            return 1
+        try:
+            overrides[tag] = int(raw)
+        except ValueError:
+            try:
+                overrides[tag] = float(raw)
+            except ValueError:
+                overrides[tag] = raw
+
+    if args.from_seed and args.step is not None:
+        print("refusing: --from-seed means step 0 with the directory discarded, "
+              "and --step means keep the directory and resume at a step. Pick "
+              "one.", file=sys.stderr)
         return 1
 
     path = Path(args.campaign)
@@ -260,7 +344,9 @@ def main() -> int:
 
     queued = squeue_rows()
     name = cfg.campaign.name
-    drivers = [j for j, n in queued if n.startswith(f"{name}-d")]
+    # `is_driver_job_name`, not `startswith(name + "-d")`: a full-slice driver is
+    # named `<campaign>-all` and the old test missed it entirely (D157).
+    drivers = [j for j, n in queued if is_driver_job_name(n, name)]
     if drivers and not args.force:
         print(f"refusing: driver {', '.join(drivers)} is in the queue for "
               f"{name}. The driver is the only writer (D056) -- scancel it, run "
@@ -276,6 +362,24 @@ def main() -> int:
     layout = Layout(layout_name, dft_root)
     if note:
         print(f"layout: {note}\n")
+
+    # `--step` is an index into the recipe's stages, so it is only meaningful
+    # against that recipe. Checked here rather than trusted: `dft_step` on a
+    # FINISHED structure is len(stages) -- one past the last step -- and the DFT
+    # stage picks up a row only `if step < len(self.recipe.stages)`
+    # (dft_stage.py:106). So requeueing a finished structure while preserving its
+    # step puts it in `selected` where NOTHING will ever claim it: it simply sits
+    # there. That is the trap this option exists to avoid, and passing
+    # --step len(stages) would walk straight back into it.
+    steps = [st.name for st in load_recipe(cfg.campaign.dft.recipe,
+                                           cfg.base_dir).stages]
+    if args.step is not None and not 0 <= args.step < len(steps):
+        print(f"refusing: --step {args.step} is not a step of recipe "
+              f"{cfg.campaign.dft.recipe}, which has {len(steps)}: "
+              f"{', '.join(f'{i}={n}' for i, n in enumerate(steps))}. "
+              f"--step {len(steps)} would mean 'already finished', and the DFT "
+              f"stage never claims such a row.", file=sys.stderr)
+        return 1
 
     discard = Path(args.discard_dir) if args.discard_dir \
         else Path(cfg.work_dir) / "discarded"
@@ -330,23 +434,75 @@ def main() -> int:
             return 0
 
         plan = []
+        missing = []
         for sid in sids:
             row = next(store.structures(id=sid), None)
             kv = row.key_value_pairs
             jobs = [j for j in job_rows if j["structure_id"]
                     and int(j["structure_id"]) == sid]
             moves = dirs_for(layout, sid, dft_root) if args.from_seed else []
-            plan.append((sid, row, kv, jobs, moves))
+            resume_from = None
+            if args.step:
+                resume_from = previous_step_dir(layout, sid, dft_root, steps,
+                                                args.step)
+                contcar = (resume_from / "CONTCAR") if resume_from else None
+                if contcar is None or not contcar.is_file() \
+                        or contcar.stat().st_size == 0:
+                    missing.append((sid, str(contcar or "no run directory")))
+                    continue
+            plan.append((sid, row, kv, jobs, moves, resume_from))
 
-        verb = "restarting from seed" if args.from_seed else "requeueing"
+        if missing:
+            print(f"SKIPPING {len(missing)} structure(s) that cannot resume at "
+                  f"step {args.step}: the geometry it must start from is not on "
+                  f"disk. Re-running them needs --from-seed, which redoes the "
+                  f"relaxation too.")
+            for sid, where in missing[:10]:
+                print(f"  {sid:>6}  {where}")
+            if len(missing) > 10:
+                print(f"  ... and {len(missing) - 10} more")
+            print()
+        if not plan:
+            print("nothing left to do.")
+            return 1
+
+        if args.from_seed:
+            verb = "restarting from seed"
+        elif args.step is not None:
+            verb = f"resuming at step {args.step} ({steps[args.step]})"
+        else:
+            verb = "requeueing"
         print(f"{verb} {len(plan)} structure(s)   ({db})\n")
+        if args.step is not None:
+            kept = ", ".join(steps[:args.step]) or "nothing"
+            print(f"  keeping on disk: {kept}\n"
+                  f"  re-running:      {', '.join(steps[args.step:])}")
+            if overrides:
+                shown = ", ".join(f"{k}={v}" for k, v in overrides.items())
+                print(f"  INCAR override:  {shown}   (first re-run; not in recipe_id)")
+            print()
         show = plan if (args.from_seed or len(plan) <= 20) else plan[:20]
-        for sid, row, kv, jobs, moves in show:
+        for sid, row, kv, jobs, moves, resume_from in show:
             formula = row.toatoms().get_chemical_formula()
+            new_step = 0 if args.from_seed else (
+                args.step if args.step is not None else kv.get(STEP_KEY, 0))
             print(f"structure {sid}  {formula}")
             print(f"  state            {kv.get('state', '?')} -> selected")
-            print(f"  {STEP_KEY:<16} {kv.get(STEP_KEY, 0)!r} -> "
-                  f"{0 if args.from_seed else kv.get(STEP_KEY, 0)!r}")
+            print(f"  {STEP_KEY:<16} {kv.get(STEP_KEY, 0)!r} -> {new_step!r}")
+            if args.step is not None:
+                print(f"  {ATTEMPT_KEY:<16} {kv.get(ATTEMPT_KEY, 0)!r} -> 0")
+                shown = ", ".join(f"{k}={v}" for k, v in overrides.items()) \
+                    if overrides else "''"
+                print(f"  {LAST_REMEDY_KEY:<16} "
+                      f"{str(kv.get(LAST_REMEDY_KEY, ''))[:42]!r} -> {shown}")
+                if FAIL_KEY in kv:
+                    print(f"  {FAIL_KEY:<16} deleted  ({str(kv[FAIL_KEY])[:42]!r})")
+                print(f"  {DIR_KEY:<16} {str(kv.get(DIR_KEY, ''))[-34:]!r}")
+                print(f"  {'':<16} -> {str(resume_from)[-34:]!r}  "
+                      f"(its CONTCAR is the geometry)")
+                for i, name in enumerate(steps):
+                    print(f"  step {i} {name:<9} "
+                          f"{'kept on disk' if i < args.step else 'RE-RUN'}")
             if args.from_seed:
                 print(f"  {ATTEMPT_KEY:<16} {kv.get(ATTEMPT_KEY, 0)!r} -> 0")
                 print(f"  {LAST_REMEDY_KEY:<16} "
@@ -361,7 +517,7 @@ def main() -> int:
                     print(f"  move             nothing on disk for this structure")
                 print(f"  job rows         {len(jobs)} deleted "
                       f"({', '.join(str(j['slurm_id']) for j in jobs) or 'none'})")
-            else:
+            elif args.step is None:
                 print(f"  {LAST_REMEDY_KEY:<16} left alone -- it resumes as the "
                       f"ladder intended")
             print()
@@ -372,7 +528,7 @@ def main() -> int:
             print("dry run -- pass --apply to write")
             return 0
 
-        for sid, row, kv, jobs, moves in plan:
+        for sid, row, kv, jobs, moves, resume_from in plan:
             if args.from_seed:
                 for run_dir in moves:
                     target = discard / f"{run_dir.name}-{stamp}-{slug}"
@@ -393,6 +549,33 @@ def main() -> int:
                     **{STEP_KEY: 0, ATTEMPT_KEY: 0, LAST_REMEDY_KEY: ""})
                 for job in jobs:
                     store.sql.execute("DELETE FROM job WHERE id=?", (job["id"],))
+            elif args.step is not None:
+                # Resume at `--step`, keeping every earlier step's output. The
+                # worker is already built for this: `prepare_step` skips a step
+                # that "already holds a converged run", keyed on CONVERGENCE and
+                # not on the OUTCAR existing (worker.py:333), so the converged
+                # relax is left alone and the unconverged static is redone at the
+                # geometry it already found. The fail reason goes with it --
+                # leaving it behind makes a requeued structure read as failed.
+                # `--set` seeds the override the FIRST re-run will use. Without
+                # it the run repeats the settings that already failed at the same
+                # geometry -- deterministic, so it fails identically -- and only
+                # the attempt AFTER that climbs to the ladder's rung. Measured on
+                # this campaign: 1,553 statics converged on their second attempt
+                # against 31 that never did, so the rung is what works and there
+                # is no reason to pay for the attempt before it.
+                remedy = json.dumps({"set": overrides, "resources": {},
+                                     "remedy": ""}) if overrides else ""
+                # DIR_KEY, not just STEP_KEY: the stage reads the geometry
+                # from `<dft_dir>/CONTCAR`, so leaving it pointed at the step
+                # that finished last makes a resume read its own output. See
+                # `previous_step_dir`.
+                store.update_structure(
+                    sid, state=StructureState.selected,
+                    delete_keys=[k for k in (FAIL_KEY,) if k in kv],
+                    **{STEP_KEY: args.step, ATTEMPT_KEY: 0,
+                       LAST_REMEDY_KEY: remedy,
+                       DIR_KEY: str(resume_from.resolve())})
             else:
                 store.set_structure_state(sid, StructureState.selected,
                                           **{STEP_KEY: int(kv.get(STEP_KEY, 0))})

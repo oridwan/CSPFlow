@@ -46,14 +46,22 @@ FAILED_STEP = "FAILED_STEP"
 #: Written on entry so a directory can name the job that ran it -- the reverse
 #: of the manifest, and the lookup nobody had when a job name pointed elsewhere.
 SLURM_TASK = "SLURM_TASK"
+#: Deleted from every step's folder once ALL steps have converged, and never
+#: before. Nothing downstream reads them: moments come from the OUTCAR's
+#: LORBIT table, and no recipe sets ICHARG, so no step restarts from a saved
+#: density. Together they were 600 GB of RE-magnets-CHGNet alone when
+#: /scratch/oridwan reached 99% full. D155.
+PURGE_ON_SUCCESS = ("CHG", "CHGCAR", "WAVECAR")
 
 
 def render(steps: list[str], *, launcher: str, binary: str, campaign: Path,
-           ntasks: int, python: str = "python") -> str:
+           ntasks: int, python: str = "python",
+           purge: tuple[str, ...] = PURGE_ON_SUCCESS) -> str:
     """The shell body for one structure's run directory.
 
     `steps` is the recipe's step names in order; `$RUN` is exported by the
-    caller's preamble and is the run directory.
+    caller's preamble and is the run directory. `purge` names the files removed
+    from every step once the whole job has converged; `()` keeps everything.
     """
     if not steps:
         raise ValueError("a combined job needs at least one step")
@@ -175,4 +183,16 @@ def render(steps: list[str], *, launcher: str, binary: str, campaign: Path,
         ]
 
     lines.append('echo "all steps done: ' + " ".join(steps) + '"')
+    if purge:
+        # Reached only when every step converged: each failure path above
+        # exits first. A failed job keeps its densities, because a failed job
+        # is the one somebody reads. `rm -f` never fails on a missing file, so
+        # this cannot turn a finished job into a `set -e` crash.
+        targets = " ".join(f'"$RUN/{s}/{f}"' for s in steps for f in purge)
+        lines += [
+            "",
+            "# ---------- purge (D155) ----------",
+            f"rm -f {targets}",
+            f'echo "purged: {" ".join(purge)}"',
+        ]
     return "\n".join(lines)
