@@ -41,6 +41,7 @@ script's header says which decision (Dxxx) it came from and when to use it.
 | `refcheck.py` | Explains why store structures are unfinished, bucketed by VASP's own error. |
 | `refhealth.py` | Checks whether each **running** store job is still making progress. |
 | `shared_store_transfer.sbatch` | Copies a store to another location with group permissions intact, on the DTN partition. |
+| `mlip_models/` | Every store phase relaxed by each of 9 MLIPs, so each model has its own complete hull (D184). `make_shards.py` → `run_shard.sbatch` (one shard, all models, one GPU) → `collect.py` → `refhull.py` (per-model `phase_diagram`, `e_above_hull`; `--table`) → `evaluate.py` (each model vs our DFT). Data and README in `$CSPFLOW_STORE/mlip_models/`. |
 
 ## `loop/`: the intuition loop
 
